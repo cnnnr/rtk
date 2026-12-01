@@ -1,0 +1,11 @@
+# Fork pipeline: path-fold only. Folds the directory prefix shared by a run of path-first lines
+# (`git ls-files`, `du -a`, file lists, `path:line<TAB>...` tables) in any Bash output, including
+# rtk's own commands. Lossless. Does not extend rtk:posthook, so `cap`, `dedup` and the rest of
+# the `term` chain stay off. The installers write this file to rtk's config directory.
+[pipeline]
+name    = "path-fold-only"
+extends = "rtk:default"
+
+[[hook.after_tool.shell]]
+name = "path-fold"
+use  = ["path-fold"]
