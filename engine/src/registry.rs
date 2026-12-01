@@ -14,6 +14,7 @@ pub mod names {
     pub const MD_SLIM: &str = "md-slim";
     pub const PROGRESS: &str = "progress";
     pub const DEDUP: &str = "dedup";
+    pub const PATH_FOLD: &str = "path-fold";
     pub const CAP: &str = "cap";
     pub const STRIP_LINE_NUMBERS: &str = "strip-line-numbers";
     pub const CCR: &str = "ccr";
@@ -49,6 +50,7 @@ pub static METHODS: &[&(dyn Method + 'static)] = &[
     &crate::methods::MD_SLIM,
     &crate::methods::PROGRESS,
     &crate::methods::DEDUP,
+    &crate::methods::PATH_FOLD,
     &crate::methods::CAP,
     &crate::methods::STRIP_LINE_NUMBERS,
     &crate::methods::SHAPE,
@@ -261,7 +263,14 @@ mod tests {
         let term: Vec<&str> = chain("term").unwrap().iter().map(|m| m.name()).collect();
         assert_eq!(
             term,
-            vec!["ansi", "progress", "dedup", "base64-elide", "cap"]
+            vec![
+                "ansi",
+                "progress",
+                "dedup",
+                "path-fold",
+                "base64-elide",
+                "cap"
+            ]
         );
         let json: Vec<&str> = chain("json").unwrap().iter().map(|m| m.name()).collect();
         assert_eq!(json, vec!["base64-elide", "toon"]);

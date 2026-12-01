@@ -6,6 +6,7 @@ pub mod grep_group;
 pub mod lockfile;
 pub mod md_slim;
 pub mod minify_json;
+pub mod path_fold;
 pub mod progress;
 pub mod rle;
 pub mod shape;
@@ -28,6 +29,7 @@ pub static GREP_GROUP: grep_group::GrepGroup = grep_group::GrepGroup;
 pub static LOCKFILE: lockfile::Lockfile = lockfile::Lockfile;
 pub static PROGRESS: progress::Progress = progress::Progress;
 pub static DEDUP: dedup::Dedup = dedup::Dedup;
+pub static PATH_FOLD: path_fold::PathFold = path_fold::PathFold;
 pub static CAP: cap::Cap = cap::Cap;
 pub static SHAPE: shape::ShapeMethod = shape::ShapeMethod;
 pub static RLE: rle::Rle = rle::Rle;
@@ -51,7 +53,7 @@ static LOCKFILE_CHAIN: [&dyn Method; 1] = [&LOCKFILE];
 // explicitly marked and recoverable via the recall file. `cap` is tail-biased
 // (bash errors live at the end) — the one deliberately lossy step, requested
 // for runaway outputs.
-static TERM_CHAIN: [&dyn Method; 5] = [&ANSI, &PROGRESS, &DEDUP, &BASE64_ELIDE, &CAP];
+static TERM_CHAIN: [&dyn Method; 6] = [&ANSI, &PROGRESS, &DEDUP, &PATH_FOLD, &BASE64_ELIDE, &CAP];
 
 pub fn chain_for(format: ContentFormat) -> &'static [&'static dyn Method] {
     match format {
@@ -115,7 +117,14 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["ansi", "progress", "dedup", "base64-elide", "cap"]
+            vec![
+                "ansi",
+                "progress",
+                "dedup",
+                "path-fold",
+                "base64-elide",
+                "cap"
+            ]
         );
     }
 
@@ -167,6 +176,29 @@ mod tests {
         assert_eq!(
             run_chain(chain_for(ContentFormat::Web), &block, &ctx),
             input
+        );
+    }
+
+    #[test]
+    fn test_term_chain_folds_a_path_list_and_leaves_other_output_alone() {
+        let ctx = MethodCtx { source: "bash" };
+        let list: String = (0..12)
+            .map(|i| format!("services/billing/src/main/java/com/example/Class{i}.java\n"))
+            .collect();
+        let block = testutil::block(&list, ContentFormat::Term);
+        let out = run_chain(chain_for(ContentFormat::Term), &block, &ctx);
+        assert!(
+            out.starts_with(
+                "[12 rows relative to services/billing/src/main/java/com/example/]\nClass0.java\n"
+            ),
+            "{out}"
+        );
+
+        let prose = "error: could not compile `foo`\nsee src/lib.rs:3\n";
+        let block = testutil::block(prose, ContentFormat::Term);
+        assert_eq!(
+            run_chain(chain_for(ContentFormat::Term), &block, &ctx),
+            prose
         );
     }
 

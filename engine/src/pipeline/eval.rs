@@ -525,7 +525,14 @@ mod tests {
         let names: Vec<&str> = methods.iter().map(|m| m.name()).collect();
         assert_eq!(
             names,
-            vec!["ansi", "progress", "dedup", "base64-elide", "cap"]
+            vec![
+                "ansi",
+                "progress",
+                "dedup",
+                "path-fold",
+                "base64-elide",
+                "cap"
+            ]
         );
 
         let mut rtk_facts = str_facts(&[("format", "term")]);
