@@ -2,7 +2,7 @@
 //!
 //! Many commands print one row per file with the path first (or right after a size column):
 //! `cut`/`awk`/`sort` over a file list, `git ls-files`, `find`, `du -a`, `path:line<TAB>...`
-//! tables. Every row restates the same
+//! tables, on Unix (`/`) and Windows (`\\`, `C:\\...`) paths alike. Every row restates the same
 //! long directory. A run of at least [`MIN_RUN`] such lines that shares a directory is
 //! rewritten as one `[N rows relative to <dir>/]` line followed by exactly N rows with that
 //! directory removed, so each original line is `<dir>/` plus the row. The count marks where
@@ -93,6 +93,10 @@ impl Method for PathFold {
     }
 }
 
+fn is_separator(c: char) -> bool {
+    c == '/' || c == '\\'
+}
+
 /// Where a path may start: after a leading `<digits><TAB>` size column (`du -a`), else at 0.
 fn path_start(line: &str) -> usize {
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
@@ -103,39 +107,62 @@ fn path_start(line: &str) -> usize {
     }
 }
 
+/// Length of a leading Windows drive (`C:` before a separator), else 0.
+fn drive_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\') {
+        2
+    } else {
+        0
+    }
+}
+
 /// `(start, token)`: the leading path of `line` and where it starts. The token runs to the first
-/// `:` or TAB (or the end of the line) and must plainly be a path: a `/` separator, a non-empty
-/// last component, and only path characters, so prose, URLs, diff markers and quoted text never
+/// `:` or TAB (or the end of the line), not counting the `:` of a `C:` drive, and must plainly be
+/// a path: a `/` or `\` separator, a non-empty last component, no empty components (so URLs and
+/// UNC paths are out), and only path characters, so prose, diff markers and quoted text never
 /// qualify.
 fn path_token(line: &str) -> Option<(usize, &str)> {
     let start = path_start(line);
     let rest = &line[start..];
-    let end = rest.find([':', '\t']).unwrap_or(rest.len());
+    let drive = drive_len(rest);
+    let end = drive
+        + rest[drive..]
+            .find([':', '\t'])
+            .unwrap_or(rest.len() - drive);
     let token = &rest[..end];
-    if !token.contains('/') || token.ends_with('/') || token.contains("//") {
+    if !token.contains(is_separator) || token.ends_with(is_separator) {
+        return None;
+    }
+    let body = &token[drive..];
+    if body
+        .chars()
+        .zip(body.chars().skip(1))
+        .any(|(a, b)| is_separator(a) && is_separator(b))
+    {
         return None;
     }
     let first = token.chars().next()?;
     if !(first.is_alphanumeric() || matches!(first, '.' | '/' | '_' | '~')) {
         return None;
     }
-    token
-        .chars()
+    body.chars()
         .all(|c| {
             c.is_alphanumeric()
-                || matches!(c, '.' | '/' | '_' | '-' | '+' | '@' | '%' | '=' | ',' | '~')
+                || is_separator(c)
+                || matches!(c, '.' | '_' | '-' | '+' | '@' | '%' | '=' | ',' | '~')
         })
         .then_some((start, token))
 }
 
-/// The directory prefix (with trailing `/`) to fold out of a run, or `None` when the run is too
-/// short, shares no directory, or folding would not save bytes.
+/// The directory prefix (with trailing separator) to fold out of a run, or `None` when the run is
+/// too short, shares no directory, or folding would not save bytes.
 fn fold_prefix<'a>(paths: &[&'a str]) -> Option<&'a str> {
     if paths.len() < MIN_RUN {
         return None;
     }
     let prefix = common_dir_prefix(paths)?;
-    if prefix == "./" {
+    if prefix == "./" || prefix == ".\\" {
         return None;
     }
     // Every row saves one prefix; the header line (and its newline) costs more than the prefix.
@@ -143,12 +170,14 @@ fn fold_prefix<'a>(paths: &[&'a str]) -> Option<&'a str> {
     (paths.len() * prefix.len() > cost + prefix.len()).then_some(prefix)
 }
 
-/// The longest directory prefix every path shares, cut on whole components and including its
-/// trailing `/` (a slice of the first path); `None` when nothing but a bare `/` is shared.
+/// The longest directory prefix every path shares, cut on whole components (`/` or `\`) and
+/// including its trailing separator (a slice of the first path). Every path must begin with
+/// those exact characters, so a run that mixes `/` and `\` for the same directory is not folded.
+/// `None` when nothing but a bare root is shared.
 fn common_dir_prefix<'a>(paths: &[&'a str]) -> Option<&'a str> {
     fn dirs(path: &str) -> Vec<&str> {
-        match path.rsplit_once('/') {
-            Some((dir, _)) => dir.split('/').collect(),
+        match path.rsplit_once(is_separator) {
+            Some((dir, _)) => dir.split(is_separator).collect(),
             None => Vec::new(),
         }
     }
@@ -175,7 +204,11 @@ fn common_dir_prefix<'a>(paths: &[&'a str]) -> Option<&'a str> {
     if len <= 1 {
         return None;
     }
-    first_path.get(..len)
+    let prefix = first_path.get(..len)?;
+    paths
+        .iter()
+        .all(|p| p.starts_with(prefix))
+        .then_some(prefix)
 }
 
 #[cfg(test)]
@@ -332,6 +365,58 @@ game-client/scene/src/main/kotlin/ChooseClipsSystem.kt:382\tactionOf\tinternal f
             "{out}"
         );
         assert_eq!(unfold(&out), input);
+    }
+
+    #[test]
+    fn folds_windows_paths_with_a_drive_letter() {
+        let input: String = (0..6)
+            .map(|i| format!("C:\\Users\\dev\\proj\\src\\main\\kotlin\\File{i}.kt:12:text\n"))
+            .collect();
+        let out = apply(&input);
+        assert!(
+            out.starts_with(
+                "[6 rows relative to C:\\Users\\dev\\proj\\src\\main\\kotlin\\]\nFile0.kt:12:text\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(unfold(&out), input);
+    }
+
+    #[test]
+    fn folds_relative_backslash_lists() {
+        let input: String = (0..10)
+            .map(|i| format!("services\\billing\\src\\main\\java\\com\\example\\Class{i}.java\n"))
+            .collect();
+        let out = apply(&input);
+        assert!(
+            out.starts_with("[10 rows relative to services\\billing\\src\\main\\java\\com\\example\\]\nClass0.java\n"),
+            "{out}"
+        );
+        assert_eq!(unfold(&out), input);
+    }
+
+    #[test]
+    fn mixed_separators_for_the_same_directory_are_untouched() {
+        let input: String = (0..8)
+            .map(|i| {
+                if i % 2 == 0 {
+                    format!("a/b/c/d/e/f/g/File{i}.kt\n")
+                } else {
+                    format!("a\\b\\c\\d\\e\\f\\g\\File{i}.kt\n")
+                }
+            })
+            .collect();
+        assert_eq!(apply(&input), input);
+    }
+
+    #[test]
+    fn unc_paths_and_a_bare_drive_are_not_folded() {
+        let unc: String = (0..8)
+            .map(|i| format!("\\\\server\\share\\some\\long\\dir\\file{i}.txt\n"))
+            .collect();
+        assert_eq!(apply(&unc), unc);
+        let drive: String = (0..8).map(|i| format!("C:\\f{i}.txt\n")).collect();
+        assert_eq!(apply(&drive), drive);
     }
 
     #[test]

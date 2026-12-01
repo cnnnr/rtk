@@ -22,5 +22,4 @@ irm https://raw.githubusercontent.com/cnnnr/rtk/refs/heads/develop/fork/install.
 
 Options: `RTK_SKIP_SETUP=1` installs only the binary, `RTK_VERSION=<tag>` pins a release,
 `RTK_INSTALL_DIR=<dir>` changes the install folder. An existing `pipeline.toml` without a path-fold rule is
-left alone. The release is built by `.github/workflows/fork-release.yml` (run by hand from the Actions tab,
-or on every push to `develop`).
+left alone. The release is built by `.github/workflows/fork-release.yml` (run by hand from the Actions tab or `gh workflow run fork-release.yml`).

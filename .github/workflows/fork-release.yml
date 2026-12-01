@@ -6,11 +6,6 @@ name: Fork release
 # fork/install.ps1 install from it. No secrets, no telemetry, no tags other than fork-latest.
 on:
   workflow_dispatch:
-  push:
-    branches: [develop]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
 
 permissions:
   contents: write

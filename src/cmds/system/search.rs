@@ -926,7 +926,8 @@ fn passthrough<T: AsRef<str>>(
 /// that `strip_ansi` leaves in place), or no shared directory component. The prefix is cut on whole components, never inside one, so
 /// `/a/foobar/x` and `/a/foobaz/y` share `/a/`, not `/a/fooba`.
 ///
-/// KNOWN LIMITATION: only `/` separates components, so Windows-style `\` paths never fold.
+/// Both `/` and `\` separate components, so Windows-style paths fold too (the prefix must match
+/// character for character in every line).
 fn fold_path_prefix(raw: &str) -> Option<String> {
     // Checked on the raw text: `lines()` would already have dropped a `\r` before `\n`.
     if raw.contains(['\0', '\r', '\x1b']) {
@@ -946,13 +947,18 @@ fn fold_path_prefix(raw: &str) -> Option<String> {
     Some(out)
 }
 
-/// The longest directory prefix every path shares, cut on whole components and including its
-/// trailing `/` (a slice of the first path). `None` when no directory is shared, or when the
-/// only shared part is the bare `/` root, which saves nothing. Never reaches into a filename.
+/// The longest directory prefix every path shares, cut on whole components (`/` or `\`) and
+/// including its trailing separator (a slice of the first path). Every path must begin with those
+/// exact characters, so a mix of `/` and `\` for the same directory is not folded. `None` when no
+/// directory is shared, or when the only shared part is the bare root, which saves nothing. Never
+/// reaches into a filename.
 fn common_dir_prefix<'a>(paths: &[&'a str]) -> Option<&'a str> {
+    fn is_separator(c: char) -> bool {
+        c == '/' || c == '\\'
+    }
     fn dirs(path: &str) -> Vec<&str> {
-        match path.rsplit_once('/') {
-            Some((dir, _)) => dir.split('/').collect(),
+        match path.rsplit_once(is_separator) {
+            Some((dir, _)) => dir.split(is_separator).collect(),
             None => Vec::new(),
         }
     }
@@ -983,7 +989,11 @@ fn common_dir_prefix<'a>(paths: &[&'a str]) -> Option<&'a str> {
     if len <= 1 {
         return None;
     }
-    first_path.get(..len)
+    let prefix = first_path.get(..len)?;
+    paths
+        .iter()
+        .all(|p| p.starts_with(prefix))
+        .then_some(prefix)
 }
 
 pub fn run(
@@ -1445,6 +1455,15 @@ mod tests {
         assert_eq!(common_dir_prefix(&["/x", "/y"]), None);
         assert_eq!(common_dir_prefix(&["x.rs", "y.rs"]), None);
         assert_eq!(common_dir_prefix(&["src/a.rs", "/abs/b.rs"]), None);
+    }
+
+    #[test]
+    fn common_dir_prefix_handles_windows_paths_and_refuses_mixed_separators() {
+        assert_eq!(
+            common_dir_prefix(&["C:\\proj\\src\\a.rs", "C:\\proj\\src\\sub\\b.rs"]),
+            Some("C:\\proj\\src\\")
+        );
+        assert_eq!(common_dir_prefix(&["a/b/x.rs", "a\\b\\y.rs"]), None);
     }
 
     #[test]
