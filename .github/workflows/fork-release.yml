@@ -26,15 +26,16 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-14
             archive: tar.gz
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-14
             archive: tar.gz
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
@@ -93,6 +94,8 @@ jobs:
   release:
     name: Publish fork-latest
     needs: build
+    # Publish whatever built: one unavailable runner (macOS capacity) must not block the rest.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - name: Download artifacts
@@ -103,7 +106,10 @@ jobs:
 
       - name: Create checksums
         working-directory: dist
-        run: sha256sum rtk-* > checksums.txt
+        run: |
+          ls rtk-* >/dev/null 2>&1 || { echo "no build artifacts to publish"; exit 1; }
+          sha256sum rtk-* > checksums.txt
+          cat checksums.txt
 
       - name: Republish the rolling release
         env:
