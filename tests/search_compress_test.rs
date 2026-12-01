@@ -109,6 +109,44 @@ fn capped_single_file_shows_header() {
 }
 
 #[test]
+fn capped_recursive_search_prints_headings_and_recovers_the_rest() {
+    if !grep_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src").join("module").join("nested");
+    std::fs::create_dir_all(&src).expect("mkdir");
+    let big: String = (0..40).map(|i| format!("needle line {i}\n")).collect();
+    std::fs::write(src.join("big.txt"), big).expect("write");
+    std::fs::write(src.join("a.txt"), "needle one\n").expect("write");
+    std::fs::write(src.join("b.txt"), "needle two\n").expect("write");
+
+    let out = rtk()
+        .args(["grep", "-rn", "needle", dir.path().to_str().unwrap()])
+        .output()
+        .expect("rtk grep");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    let prefix = format!("{}/src/module/nested/", dir.path().display());
+    assert!(
+        stdout.starts_with(&format!("42 matches in 3 files under {prefix}:\n\n")),
+        "header must carry the shared directory:\n{stdout}"
+    );
+    // One heading per file, rows without the path, per-file cap with a recovery hint.
+    assert!(stdout.contains("\na.txt\n1:needle one\n"), "{stdout}");
+    assert!(stdout.contains("\nbig.txt\n1:needle line 0\n"), "{stdout}");
+    assert!(stdout.contains("  +15 more in big.txt"), "{stdout}");
+    assert!(
+        stdout.contains("rtk recall"),
+        "recovery hint missing:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains(&format!("{prefix}big.txt:")),
+        "rows must not repeat the path:\n{stdout}"
+    );
+}
+
+#[test]
 fn true_no_match_exits_1() {
     if !grep_available() {
         return;

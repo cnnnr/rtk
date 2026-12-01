@@ -273,6 +273,145 @@ fn match_block(path: &str, entries: &[(usize, bool, String)]) -> String {
     s
 }
 
+/// One file's parsed matches: `(line number, is_match, cleaned content)`.
+type FileEntry = (usize, bool, String);
+
+/// Display options and caps for [`format_capped`].
+struct CappedLayout {
+    show_file: bool,
+    show_line: bool,
+    has_context: bool,
+    max_results: usize,
+    per_file: usize,
+    total_matches: usize,
+}
+
+/// Recovery hook for what the caps dropped: `(full block, slug, first hidden line)` returns the
+/// hint text to print, or `None` when nothing could be saved. Injected so [`format_capped`] has
+/// no side effects.
+type TeeHint<'a> = dyn FnMut(&str, &str, usize) -> Option<String> + 'a;
+
+/// True when folding `prefix` into the header beats repeating it in every heading: the saving
+/// is one prefix per extra file, the cost is the prefix plus ` under ` on the header.
+fn prefix_fold_pays(prefix: &str, shown_files: usize) -> bool {
+    prefix != "./" && shown_files.saturating_sub(1) * prefix.len() > " under ".len() + prefix.len()
+}
+
+/// Capped match output. With a filename and line numbers shown, each file gets one heading (its
+/// path, relative to the directory every file shares when that pays, otherwise in full) followed
+/// by `line:text` rows, instead of the path on every row. Without line numbers the rows keep the
+/// `path{sep}text` shape (relative to the shared directory when it pays). `files` must be
+/// sorted. Returns the text and whether the caps hid anything.
+fn format_capped(
+    files: &[(&str, &[FileEntry])],
+    layout: &CappedLayout,
+    tee: &mut TeeHint<'_>,
+) -> (String, bool) {
+    // Pass 1: which files print, and how many of their entries.
+    let mut plan: Vec<(usize, usize)> = Vec::new();
+    let mut skipped: Vec<usize> = Vec::new();
+    let mut shown = 0;
+    for (idx, (_, entries)) in files.iter().enumerate() {
+        if shown >= layout.max_results {
+            skipped.push(idx);
+            continue;
+        }
+        let n = entries
+            .len()
+            .min(layout.per_file)
+            .min(layout.max_results - shown);
+        shown += n;
+        plan.push((idx, n));
+    }
+
+    // Headings need line numbers. Without them a heading's rows are bare text: an empty row
+    // would read as the blank separator between files, a context row would look like a match,
+    // and `12:30 ...` would read as a row number. Those keep `path{sep}text` rows.
+    let headings = layout.show_file && layout.show_line;
+
+    // The header counts every file, skipped ones included, so the prefix it states must hold
+    // for all of them; only the cost check looks at the files that print.
+    let prefix = if layout.show_file {
+        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
+        common_dir_prefix(&paths).filter(|p| prefix_fold_pays(p, plan.len()))
+    } else {
+        None
+    };
+
+    let mut body = String::new();
+    for (pos, (idx, n)) in plan.iter().enumerate() {
+        let (file, entries) = files[*idx];
+        let display = match prefix {
+            Some(p) => file.strip_prefix(p).unwrap_or(file),
+            None => file,
+        };
+        if headings {
+            if pos > 0 {
+                body.push('\n');
+            }
+            body.push_str(display);
+            body.push('\n');
+        }
+
+        let mut prev_line: usize = 0;
+        for (line_num, is_match, content) in entries.iter().take(*n) {
+            if layout.has_context && prev_line > 0 && *line_num > prev_line + 1 {
+                body.push_str("--\n");
+            }
+            prev_line = *line_num;
+            let sep = if *is_match { ':' } else { '-' };
+            if layout.show_file && !headings {
+                body.push_str(display);
+                body.push(sep);
+            }
+            if layout.show_line {
+                body.push_str(&line_num.to_string());
+                body.push(sep);
+            }
+            body.push_str(content);
+            body.push('\n');
+        }
+
+        let remaining = entries.len() - n;
+        if remaining == 0 {
+            continue;
+        }
+        // The tee keeps the real path, so the recovered lines stay openable.
+        match tee(&match_block(file, entries), &grep_slug(*idx, file), n + 1) {
+            Some(hint) => {
+                body.push_str(&format!("  +{} more in {} {}\n", remaining, display, hint))
+            }
+            None => body.push_str(&format!("  +{} more in {}\n", remaining, display)),
+        }
+    }
+
+    if !skipped.is_empty() {
+        let block: String = skipped
+            .iter()
+            .map(|i| match_block(files[*i].0, files[*i].1))
+            .collect();
+        let hint = tee(&block, "grep_skipped", 1)
+            .map(|h| format!(" {}", h))
+            .unwrap_or_default();
+        if headings && !plan.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&format!("+{} more files{}\n", skipped.len(), hint));
+    }
+
+    let capped = shown < layout.total_matches || !skipped.is_empty();
+    let header = match prefix {
+        Some(p) => format!(
+            "{} matches in {} files under {}:",
+            layout.total_matches,
+            files.len(),
+            p
+        ),
+        None => format!("{} matches in {} files:", layout.total_matches, files.len()),
+    };
+    (format!("{}\n\n{}", header, body), capped)
+}
+
 /// Extracts `(patterns, paths, flags, has_format_flag, detected)` from the trailing args' tokens,
 /// read with `engine`'s grammar ([`tokenize_search_args`]). `patterns` is the positional
 /// pattern plus all `-e`/`--regexp` values (empty → error); `paths` is the remaining
@@ -798,6 +937,19 @@ fn fold_path_prefix(raw: &str) -> Option<String> {
         return None;
     }
 
+    let prefix = common_dir_prefix(&paths)?;
+    let mut out = format!("{} ({} files)\n", prefix, paths.len());
+    for path in &paths {
+        out.push_str(path.strip_prefix(prefix).unwrap_or(path));
+        out.push('\n');
+    }
+    Some(out)
+}
+
+/// The longest directory prefix every path shares, cut on whole components and including its
+/// trailing `/` (a slice of the first path). `None` when no directory is shared, or when the
+/// only shared part is the bare `/` root, which saves nothing. Never reaches into a filename.
+fn common_dir_prefix<'a>(paths: &[&'a str]) -> Option<&'a str> {
     fn dirs(path: &str) -> Vec<&str> {
         match path.rsplit_once('/') {
             Some((dir, _)) => dir.split('/').collect(),
@@ -805,7 +957,8 @@ fn fold_path_prefix(raw: &str) -> Option<String> {
         }
     }
 
-    let first = dirs(paths[0]);
+    let first_path = *paths.first()?;
+    let first = dirs(first_path);
     let mut common = first.len();
     for path in &paths[1..] {
         let shared = dirs(path)
@@ -819,20 +972,18 @@ fn fold_path_prefix(raw: &str) -> Option<String> {
             return None;
         }
     }
-
-    // An absolute path splits to a leading empty component, so `/a/b` rejoins with its slash;
-    // a bare `/` root is the one prefix that saves nothing.
-    let prefix = format!("{}/", first[..common].join("/"));
-    if prefix.len() <= 1 {
+    if common == 0 {
         return None;
     }
 
-    let mut out = format!("{} ({} files)\n", prefix, paths.len());
-    for path in &paths {
-        out.push_str(path.strip_prefix(&prefix).unwrap_or(path));
-        out.push('\n');
+    // Components are slices of `first_path`, so the prefix length is their lengths plus the
+    // separators between them and the trailing one. An absolute path splits to a leading empty
+    // component, so `/a/b` keeps its slash.
+    let len = first[..common].iter().map(|c| c.len()).sum::<usize>() + common;
+    if len <= 1 {
+        return None;
     }
-    Some(out)
+    first_path.get(..len)
 }
 
 pub fn run(
@@ -1006,91 +1157,37 @@ pub fn run(
     let has_context = detected_flags.context;
 
     let per_file = config::limits().grep_max_per_file;
-    let mut files: Vec<_> = by_file.iter().collect();
-    files.sort_by_key(|(f, _)| *f);
+    let mut sorted: Vec<_> = by_file.iter().collect();
+    sorted.sort_by_key(|(f, _)| *f);
+    let files: Vec<(&str, &[FileEntry])> = sorted
+        .iter()
+        .map(|(f, e)| (f.as_str(), e.as_slice()))
+        .collect();
 
-    let mut body = String::new();
-    let mut shown = 0;
-    let mut skipped_files = 0;
-    let mut skipped_block = String::new();
-    for (idx, (file, entries)) in files.into_iter().enumerate() {
-        if shown >= max_results {
-            skipped_files += 1;
-            skipped_block.push_str(&match_block(file, entries));
-            continue;
-        }
-
-        let file_display = compact_path(file);
-        let mut file_shown = 0;
-        let mut prev_line: usize = 0;
-        for (line_num, is_match, content) in entries.iter().take(per_file) {
-            if shown >= max_results {
-                break;
-            }
-            if has_context && prev_line > 0 && *line_num > prev_line + 1 {
-                body.push_str("--\n");
-            }
-            prev_line = *line_num;
-            let sep = if *is_match { ':' } else { '-' };
-            if show_file {
-                body.push_str(&file_display);
-                body.push(sep);
-            }
-            if show_line {
-                body.push_str(&line_num.to_string());
-                body.push(sep);
-            }
-            body.push_str(content);
-            body.push('\n');
-            shown += 1;
-            file_shown += 1;
-        }
-
-        let remaining = entries.len() - file_shown;
-        if remaining == 0 {
-            continue;
-        }
-        // Tee the file's full matches (real path) so the tail hint recovers them
-        // openably, skipping the lines already shown.
-        let full_block = match_block(file, entries);
-        match crate::core::tee::force_tee_tail_hint(
-            &full_block,
-            &grep_slug(idx, file),
-            file_shown + 1,
-        ) {
-            Some(hint) => body.push_str(&format!(
-                "  +{} more in {} {}\n",
-                remaining, file_display, hint
-            )),
-            None => body.push_str(&format!("  +{} more in {}\n", remaining, file_display)),
-        }
-    }
-
-    if skipped_files > 0 {
-        let hint = crate::core::tee::force_tee_tail_hint(&skipped_block, "grep_skipped", 1)
-            .map(|h| format!(" {}", h))
-            .unwrap_or_default();
-        body.push_str(&format!("+{} more files{}\n", skipped_files, hint));
-    }
+    // Only format (and tee) when a cap could bite; otherwise the faithful baseline stands.
+    let could_cap = files.iter().map(|(_, e)| e.len()).sum::<usize>() > max_results
+        || files.iter().any(|(_, e)| e.len() > per_file);
+    let layout = CappedLayout {
+        show_file,
+        show_line,
+        has_context,
+        max_results,
+        per_file,
+        total_matches,
+    };
+    let capped_output = if could_cap {
+        Some(format_capped(&files, &layout, &mut |block, slug, from| {
+            crate::core::tee::force_tee_tail_hint(block, slug, from)
+        }))
+    } else {
+        None
+    };
 
     // Switch to the grouped form only when capping actually shrank the output;
     // otherwise emit the faithful baseline, so RTK never exceeds the real command.
-    let capped = shown < total_matches || skipped_files > 0;
-    let rtk_output = if capped {
-        format!(
-            "{} matches in {} files:\n\n{}",
-            total_matches,
-            by_file.len(),
-            body
-        )
-    } else {
-        body
-    };
-
-    let output = if capped && rtk_output.len() < plain.len() {
-        rtk_output
-    } else {
-        plain
+    let output = match capped_output {
+        Some((rtk_output, true)) if rtk_output.len() < plain.len() => rtk_output,
+        _ => plain,
     };
 
     print!("{}", output);
@@ -1303,24 +1400,6 @@ fn clean_line(line: &str, max_len: usize, context_re: Option<&Regex>, pattern: &
     }
 }
 
-fn compact_path(path: &str) -> String {
-    if path.len() <= 50 {
-        return path.to_string();
-    }
-
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.len() <= 3 {
-        return path.to_string();
-    }
-
-    format!(
-        "{}/.../{}/{}",
-        parts[0],
-        parts[parts.len() - 2],
-        parts[parts.len() - 1]
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1342,11 +1421,313 @@ mod tests {
         assert!(cleaned.len() <= 50);
     }
 
+    // ---- common_dir_prefix ----
+
     #[test]
-    fn test_compact_path() {
-        let path = "/Users/patrick/dev/project/src/components/Button.tsx";
-        let compact = compact_path(path);
-        assert!(compact.len() <= 60);
+    fn common_dir_prefix_shared_components() {
+        assert_eq!(
+            common_dir_prefix(&["/a/b/x.rs", "/a/b/c/y.rs"]),
+            Some("/a/b/")
+        );
+    }
+
+    #[test]
+    fn common_dir_prefix_cuts_on_whole_components() {
+        assert_eq!(
+            common_dir_prefix(&["/a/foobar/x", "/a/foobaz/y"]),
+            Some("/a/")
+        );
+    }
+
+    #[test]
+    fn common_dir_prefix_none_without_shared_directory() {
+        assert_eq!(common_dir_prefix(&["a/x.rs", "b/y.rs"]), None);
+        assert_eq!(common_dir_prefix(&["/x", "/y"]), None);
+        assert_eq!(common_dir_prefix(&["x.rs", "y.rs"]), None);
+        assert_eq!(common_dir_prefix(&["src/a.rs", "/abs/b.rs"]), None);
+    }
+
+    #[test]
+    fn common_dir_prefix_single_path_is_its_directory() {
+        assert_eq!(common_dir_prefix(&["src/a/x.rs"]), Some("src/a/"));
+    }
+
+    // ---- format_capped ----
+
+    fn entries(lines: &[(usize, &str)]) -> Vec<FileEntry> {
+        lines
+            .iter()
+            .map(|(n, t)| (*n, true, t.to_string()))
+            .collect()
+    }
+
+    fn layout(show_file: bool, max_results: usize, total_matches: usize) -> CappedLayout {
+        CappedLayout {
+            show_file,
+            show_line: true,
+            has_context: false,
+            max_results,
+            per_file: 25,
+            total_matches,
+        }
+    }
+
+    fn est_tokens(s: &str) -> usize {
+        s.len().div_ceil(4)
+    }
+
+    #[test]
+    fn capped_heading_folds_shared_prefix_into_header() {
+        let two = entries(&[(1, "one"), (2, "two")]);
+        let p = "src/main/kotlin/com/example/gpu/";
+        let names = [
+            format!("{p}A.kt"),
+            format!("{p}B.kt"),
+            format!("{p}C.kt"),
+            format!("{p}D.kt"),
+        ];
+        let files: Vec<(&str, &[FileEntry])> =
+            names.iter().map(|n| (n.as_str(), two.as_slice())).collect();
+        let (out, capped) = format_capped(&files, &layout(true, 5, 8), &mut |_, _, _| None);
+        assert!(capped);
+        assert_eq!(
+            out,
+            "8 matches in 4 files under src/main/kotlin/com/example/gpu/:\n\n\
+             A.kt\n1:one\n2:two\n\n\
+             B.kt\n1:one\n2:two\n\n\
+             C.kt\n1:one\n  +1 more in C.kt\n\n\
+             +1 more files\n"
+        );
+    }
+
+    #[test]
+    fn capped_heading_uses_full_paths_when_prefix_does_not_pay() {
+        let two = entries(&[(1, "a"), (2, "b")]);
+        let files: Vec<(&str, &[FileEntry])> = vec![
+            ("src/a/x.rs", two.as_slice()),
+            ("src/a/y.rs", two.as_slice()),
+        ];
+        let (out, capped) = format_capped(&files, &layout(true, 3, 4), &mut |_, _, _| None);
+        assert!(capped);
+        assert_eq!(
+            out,
+            "4 matches in 2 files:\n\n\
+             src/a/x.rs\n1:a\n2:b\n\n\
+             src/a/y.rs\n1:a\n  +1 more in src/a/y.rs\n"
+        );
+    }
+
+    #[test]
+    fn capped_mixed_roots_keep_full_path_headings() {
+        let one = entries(&[(1, "a")]);
+        let files: Vec<(&str, &[FileEntry])> = vec![
+            ("/abs/b.rs", one.as_slice()),
+            ("lib/c.rs", one.as_slice()),
+            ("src/a.rs", one.as_slice()),
+        ];
+        let (out, _) = format_capped(&files, &layout(true, 2, 3), &mut |_, _, _| None);
+        assert!(!out.contains(" under "), "{out}");
+        assert!(out.contains("\n/abs/b.rs\n1:a\n"), "{out}");
+        assert!(out.contains("\nlib/c.rs\n1:a\n"), "{out}");
+    }
+
+    #[test]
+    fn capped_single_file_without_filename_has_no_headings() {
+        let three = entries(&[(1, "a"), (2, "b"), (3, "c")]);
+        let files: Vec<(&str, &[FileEntry])> = vec![("only.rs", three.as_slice())];
+        let (out, capped) = format_capped(&files, &layout(false, 2, 3), &mut |_, _, _| None);
+        assert!(capped);
+        assert_eq!(
+            out,
+            "3 matches in 1 files:\n\n1:a\n2:b\n  +1 more in only.rs\n"
+        );
+    }
+
+    #[test]
+    fn capped_more_hint_sits_after_the_file_before_the_separator() {
+        let two = entries(&[(1, "a"), (2, "b")]);
+        let files: Vec<(&str, &[FileEntry])> =
+            vec![("x/a.rs", two.as_slice()), ("y/b.rs", two.as_slice())];
+        let mut tee_calls = Vec::new();
+        let (out, _) = format_capped(&files, &layout(true, 3, 4), &mut |block, slug, from| {
+            tee_calls.push((block.to_string(), slug.to_string(), from));
+            Some("[tee]".to_string())
+        });
+        assert!(
+            out.contains("y/b.rs\n1:a\n  +1 more in y/b.rs [tee]\n"),
+            "{out}"
+        );
+        // The tee keeps the real path, openable, and skips what was shown.
+        assert_eq!(tee_calls.len(), 1);
+        assert_eq!(tee_calls[0].0, "y/b.rs:1:a\ny/b.rs:2:b\n");
+        assert_eq!(tee_calls[0].2, 2);
+    }
+
+    #[test]
+    fn capped_context_separator_stays_inside_a_file() {
+        let e: Vec<FileEntry> = vec![
+            (1, true, "a".into()),
+            (2, false, "b".into()),
+            (10, true, "c".into()),
+        ];
+        let files: Vec<(&str, &[FileEntry])> = vec![("x.rs", e.as_slice())];
+        let mut l = layout(true, 3, 2);
+        l.has_context = true;
+        let (out, _) = format_capped(&files, &l, &mut |_, _, _| None);
+        assert!(out.contains("x.rs\n1:a\n2-b\n--\n10:c\n"), "{out}");
+    }
+
+    #[test]
+    fn capped_without_line_numbers_keeps_path_rows_and_the_match_context_difference() {
+        // `grep -r foo dir` (no -n): an empty match row and a context row must stay distinct
+        // from a file separator, so no headings and the old `path{sep}text` row shape.
+        let a: Vec<FileEntry> = vec![
+            (1, true, String::new()),
+            (2, false, "ctx".into()),
+            (3, true, "12:30 up".into()),
+        ];
+        let b = entries(&[(1, "x")]);
+        let c = entries(&[(1, "y")]);
+        let d = entries(&[(1, "z")]);
+        let files: Vec<(&str, &[FileEntry])> = vec![
+            ("src/main/kotlin/a/A.kt", a.as_slice()),
+            ("src/main/kotlin/a/B.kt", b.as_slice()),
+            ("src/main/kotlin/a/C.kt", c.as_slice()),
+            ("src/main/kotlin/a/D.kt", d.as_slice()),
+        ];
+        let mut l = layout(true, 5, 6);
+        l.show_line = false;
+        let (out, capped) = format_capped(&files, &l, &mut |_, _, _| None);
+        assert!(capped);
+        assert_eq!(
+            out,
+            "6 matches in 4 files under src/main/kotlin/a/:\n\n\
+             A.kt:\nA.kt-ctx\nA.kt:12:30 up\nB.kt:x\nC.kt:y\n\
+             +1 more files\n"
+        );
+    }
+
+    #[test]
+    fn capped_header_prefix_must_hold_for_skipped_files_too() {
+        // Shown files all live under src/a/, the skipped one under src/b/: stating
+        // `under src/a/` for "N files" would be false, so the prefix covers every file.
+        let one = entries(&[(1, "m")]);
+        let files: Vec<(&str, &[FileEntry])> = vec![
+            ("src/a/deep/dir/X.kt", one.as_slice()),
+            ("src/a/deep/dir/Y.kt", one.as_slice()),
+            ("src/a/deep/dir/Z.kt", one.as_slice()),
+            ("src/b/deep/dir/W.kt", one.as_slice()),
+        ];
+        let (out, capped) = format_capped(&files, &layout(true, 3, 4), &mut |_, _, _| None);
+        assert!(capped);
+        assert!(!out.contains(" under "), "{out}");
+        assert!(out.starts_with("4 matches in 4 files:\n\n"), "{out}");
+        assert!(out.contains("\nsrc/a/deep/dir/X.kt\n1:m\n"), "{out}");
+        assert!(out.ends_with("\n+1 more files\n"), "{out}");
+    }
+
+    /// Engine `-nH --null` stdout, with NUL written as `<NUL>` so the fixture stays text.
+    fn parse_fixture() -> (Vec<String>, HashMap<String, Vec<FileEntry>>) {
+        let raw =
+            include_str!("../../../tests/fixtures/grep_capped_raw.txt").replace("<NUL>", "\0");
+        let mut by_file: HashMap<String, Vec<FileEntry>> = HashMap::new();
+        for line in raw.lines() {
+            let (file, n, is_match, content) = parse_match_line(line).expect("fixture line");
+            by_file
+                .entry(file)
+                .or_default()
+                .push((n, is_match, content.to_string()));
+        }
+        (raw.lines().map(str::to_string).collect(), by_file)
+    }
+
+    #[test]
+    fn capped_round_trip_unfolds_to_the_raw_match_set() {
+        let (_, by_file) = parse_fixture();
+        let mut sorted: Vec<_> = by_file.iter().collect();
+        sorted.sort_by_key(|(f, _)| *f);
+        let files: Vec<(&str, &[FileEntry])> = sorted
+            .iter()
+            .map(|(f, e)| (f.as_str(), e.as_slice()))
+            .collect();
+        let total: usize = files.iter().map(|(_, e)| e.len()).sum();
+        let (out, capped) = format_capped(&files, &layout(true, 200, total), &mut |_, _, _| None);
+        assert!(capped);
+
+        // Expected: the caps applied independently of the formatter.
+        let mut expected = Vec::new();
+        'outer: for (f, e) in &files {
+            for (n, _, t) in e.iter().take(25) {
+                if expected.len() >= 200 {
+                    break 'outer;
+                }
+                expected.push(format!("{f}:{n}:{t}"));
+            }
+        }
+
+        let prefix = out
+            .lines()
+            .next()
+            .and_then(|h| h.split_once(" under "))
+            .map(|(_, p)| p.trim_end_matches(':').to_string())
+            .unwrap_or_default();
+        let mut got = Vec::new();
+        let mut current = String::new();
+        for line in out.lines().skip(1) {
+            let is_match_line = line
+                .split_once(':')
+                .is_some_and(|(n, _)| n.parse::<usize>().is_ok());
+            if line.is_empty() || line.starts_with('+') || line.starts_with("  +") {
+                continue;
+            } else if is_match_line {
+                let (n, t) = line.split_once(':').unwrap();
+                got.push(format!("{current}:{n}:{t}"));
+            } else {
+                current = format!("{prefix}{line}");
+            }
+        }
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn capped_heading_saves_at_least_20_percent_over_raw_grep() {
+        let (raw_lines, by_file) = parse_fixture();
+        let raw: String = raw_lines
+            .iter()
+            .filter_map(|l| format_match_line(l, true, true))
+            .collect();
+        let mut sorted: Vec<_> = by_file.iter().collect();
+        sorted.sort_by_key(|(f, _)| *f);
+        let files: Vec<(&str, &[FileEntry])> = sorted
+            .iter()
+            .map(|(f, e)| (f.as_str(), e.as_slice()))
+            .collect();
+        let total: usize = files.iter().map(|(_, e)| e.len()).sum();
+        let (out, capped) = format_capped(&files, &layout(true, 200, total), &mut |_, _, _| None);
+        assert!(capped);
+        // chars/4, as `tracking.rs` estimates tokens. A whitespace count cannot see this saving:
+        // `path:5:import x` and `5:import x` are the same two whitespace tokens.
+        let savings = 100.0 - est_tokens(&out) as f64 / est_tokens(&raw) as f64 * 100.0;
+        assert!(savings >= 20.0, "expected >=20% savings, got {savings:.1}%");
+
+        // Against only the rows that are shown, so the cap alone cannot account for the saving.
+        let mut shown_raw = String::new();
+        let mut rows = 0;
+        'outer: for (f, e) in &files {
+            for (n, _, t) in e.iter().take(25) {
+                if rows >= 200 {
+                    break 'outer;
+                }
+                shown_raw.push_str(&format!("{f}:{n}:{t}\n"));
+                rows += 1;
+            }
+        }
+        let layout_savings =
+            100.0 - est_tokens(&out) as f64 / est_tokens(&shown_raw) as f64 * 100.0;
+        assert!(
+            layout_savings >= 20.0,
+            "layout alone must save >=20% of the shown rows, got {layout_savings:.1}%"
+        );
     }
 
     #[test]
