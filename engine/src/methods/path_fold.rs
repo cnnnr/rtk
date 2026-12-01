@@ -1,7 +1,8 @@
 //! `path-fold` layer: folds the directory prefix a run of path-first lines shares.
 //!
-//! Many commands print one row per file with the path first: `cut`/`awk`/`sort` over a
-//! file list, `git ls-files`, `find`, `path:line<TAB>...` tables. Every row restates the same
+//! Many commands print one row per file with the path first (or right after a size column):
+//! `cut`/`awk`/`sort` over a file list, `git ls-files`, `find`, `du -a`, `path:line<TAB>...`
+//! tables. Every row restates the same
 //! long directory. A run of at least [`MIN_RUN`] such lines that shares a directory is
 //! rewritten as one `[N rows relative to <dir>/]` line followed by exactly N rows with that
 //! directory removed, so each original line is `<dir>/` plus the row. The count marks where
@@ -9,13 +10,15 @@
 //!
 //! Lossless and deterministic; nothing is dropped, so no recall copy is needed. It only
 //! fires when the fold costs fewer bytes than it saves, and a line is a path only when its
-//! first token (up to the first `:` or TAB) looks like a plain relative or absolute path.
+//! first token (up to the first `:` or TAB, after an optional `<digits><TAB>` size column) looks
+//! like a plain relative or absolute path.
 
 use crate::block::Block;
 use crate::method::{Method, MethodCtx, MethodInfo, Outcome};
 
-/// Shorter runs rarely repay the header line.
-const MIN_RUN: usize = 8;
+/// Below this a header can never repay itself; above it the byte-cost check in
+/// [`fold_prefix`] decides.
+const MIN_RUN: usize = 4;
 
 /// Present in every header; also the guard that keeps the method idempotent.
 const HEADER_MARK: &str = " rows relative to ";
@@ -44,7 +47,7 @@ impl Method for PathFold {
         }
 
         let lines: Vec<&str> = input.lines().collect();
-        let tokens: Vec<Option<&str>> = lines.iter().map(|l| path_token(l)).collect();
+        let tokens: Vec<Option<(usize, &str)>> = lines.iter().map(|l| path_token(l)).collect();
 
         let mut out: Vec<String> = Vec::with_capacity(lines.len() + 2);
         let mut changed = false;
@@ -59,12 +62,18 @@ impl Method for PathFold {
             while end < lines.len() && tokens[end].is_some() {
                 end += 1;
             }
-            let run_paths: Vec<&str> = tokens[i..end].iter().flatten().copied().collect();
+            let run_paths: Vec<&str> = tokens[i..end].iter().flatten().map(|(_, t)| *t).collect();
             match fold_prefix(&run_paths) {
                 Some(prefix) => {
                     out.push(header(end - i, prefix));
-                    for line in &lines[i..end] {
-                        out.push(line.strip_prefix(prefix).unwrap_or(line).to_string());
+                    for (line, token) in lines[i..end].iter().zip(&tokens[i..end]) {
+                        // The path starts after any size column; cut the prefix out of there.
+                        let start = token.map_or(0, |(start, _)| start);
+                        out.push(format!(
+                            "{}{}",
+                            &line[..start],
+                            &line[start + prefix.len()..]
+                        ));
                     }
                     changed = true;
                 }
@@ -84,12 +93,25 @@ impl Method for PathFold {
     }
 }
 
-/// The leading path of `line`: everything before the first `:` or TAB (or the whole line),
-/// when it plainly is a path. Plain means a `/` separator, a non-empty last component, and only
-/// path characters, so prose, URLs, diff markers and quoted text never qualify.
-fn path_token(line: &str) -> Option<&str> {
-    let end = line.find([':', '\t']).unwrap_or(line.len());
-    let token = &line[..end];
+/// Where a path may start: after a leading `<digits><TAB>` size column (`du -a`), else at 0.
+fn path_start(line: &str) -> usize {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && line.as_bytes().get(digits) == Some(&b'\t') {
+        digits + 1
+    } else {
+        0
+    }
+}
+
+/// `(start, token)`: the leading path of `line` and where it starts. The token runs to the first
+/// `:` or TAB (or the end of the line) and must plainly be a path: a `/` separator, a non-empty
+/// last component, and only path characters, so prose, URLs, diff markers and quoted text never
+/// qualify.
+fn path_token(line: &str) -> Option<(usize, &str)> {
+    let start = path_start(line);
+    let rest = &line[start..];
+    let end = rest.find([':', '\t']).unwrap_or(rest.len());
+    let token = &rest[..end];
     if !token.contains('/') || token.ends_with('/') || token.contains("//") {
         return None;
     }
@@ -103,7 +125,7 @@ fn path_token(line: &str) -> Option<&str> {
             c.is_alphanumeric()
                 || matches!(c, '.' | '/' | '_' | '-' | '+' | '@' | '%' | '=' | ',' | '~')
         })
-        .then_some(token)
+        .then_some((start, token))
 }
 
 /// The directory prefix (with trailing `/`) to fold out of a run, or `None` when the run is too
@@ -173,7 +195,8 @@ mod tests {
         }
     }
 
-    /// Reverses the fold: each header's N following rows get its prefix back.
+    /// Reverses the fold: each header's N following rows get its prefix back (after any
+    /// leading `<digits><TAB>` size column).
     fn unfold(folded: &str) -> String {
         let mut out = Vec::new();
         let mut lines = folded.lines();
@@ -188,7 +211,9 @@ mod tests {
             match parsed {
                 Some((n, prefix)) => {
                     for _ in 0..n {
-                        out.push(format!("{prefix}{}", lines.next().expect("row")));
+                        let row = lines.next().expect("row");
+                        let at = path_start(row);
+                        out.push(format!("{}{prefix}{}", &row[..at], &row[at..]));
                     }
                 }
                 None => out.push(line.to_string()),
@@ -270,8 +295,49 @@ game-client/scene/src/main/kotlin/ChooseClipsSystem.kt:382\tactionOf\tinternal f
 
     #[test]
     fn short_run_is_untouched() {
-        let input: String = (0..7)
+        let input: String = (0..3)
             .map(|i| format!("services/billing/src/main/java/com/example/Class{i}.java\n"))
+            .collect();
+        assert_eq!(apply(&input), input);
+    }
+
+    #[test]
+    fn four_rows_with_a_long_prefix_fold() {
+        let input: String = (0..4)
+            .map(|i| format!("services/billing/src/main/java/com/example/Class{i}.java\n"))
+            .collect();
+        let out = apply(&input);
+        assert!(
+            out.starts_with("[4 rows relative to services/billing/src/main/java/com/example/]\n")
+        );
+        assert!(out.len() < input.len());
+        assert_eq!(unfold(&out), input);
+    }
+
+    #[test]
+    fn folds_du_rows_after_the_size_column() {
+        let mut input = String::new();
+        for i in 0..6 {
+            input.push_str(&format!(
+                "{}\tgame-core/map/src/main/kotlin/dev/example/Name{i}.kt\n",
+                4 * (i + 1)
+            ));
+        }
+        input.push_str("120\tgame-core/map/src/main/kotlin/dev/example\n");
+        let out = apply(&input);
+        assert!(
+            out.starts_with(
+                "[7 rows relative to game-core/map/src/main/kotlin/dev/]\n4\texample/Name0.kt\n"
+            ),
+            "{out}"
+        );
+        assert_eq!(unfold(&out), input);
+    }
+
+    #[test]
+    fn a_bare_number_line_is_not_a_du_row() {
+        let input: String = (0..6)
+            .map(|i| format!("{}\tnot a path {i}\n", i + 1))
             .collect();
         assert_eq!(apply(&input), input);
     }
